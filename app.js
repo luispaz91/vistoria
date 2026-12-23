@@ -1,6 +1,6 @@
 'use strict';
 /* Vistoria em Campo — versão de teste de campo. Tudo fica gravado no aparelho (IndexedDB). */
-const VERSAO = 'teste 0.2';
+const VERSAO = 'teste 0.3';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -8,6 +8,7 @@ const pad2 = n => String(n).padStart(2, '0');
 const MESES = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
 const dataCurta = d => `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${d.getFullYear()}`;
 const dataExtenso = d => `${d.getDate()} de ${MESES[d.getMonth()]} de ${d.getFullYear()}`;
+const vazio = v => v == null || v === '';
 
 /* ---------- banco local ---------- */
 const DB = (() => {
@@ -36,6 +37,7 @@ const DB = (() => {
     put: (s, v) => tx(s, 'readwrite', o => o.put(v)),
     del: (s, k) => tx(s, 'readwrite', o => o.delete(k)),
     fotosDe: id => tx('fotos', 'readonly', o => o.index('os').getAll(id)),
+    contarFotos: id => tx('fotos', 'readonly', o => o.index('os').count(id)),
   };
 })();
 
@@ -71,7 +73,7 @@ function lerTxt(t) {
     prazoDias: parseInt(g(/Prazo de execu\S+?\.*:\s*(\d+)/), 10) || 0,
     contato: g(/Nome do contato\.*:\s*(.+)/), telefone: g(/Telefone contato:\s*(.+)/),
     agencia: g(/^Demandante:\s*(.+)$/m), correspondente: g(/Executado por:\s*[\d.\/-]+\s*(.+)/),
-    descricao: g(/Descri\S+:\s*(.+)/), condominio: '', recado: '',
+    descricao: g(/Descri\S+:\s*(.+)/), condominio: '', recado: '', apelido: '',
   };
   if (o.descricao === '...') o.descricao = '';
   return o;
@@ -80,19 +82,40 @@ function vencimento(o) {
   const m = (o.dataOS || '').match(/(\d{2})\/(\d{2})\/(\d{4})/);
   if (!m || !o.prazoDias) return null;
   const d = new Date(+m[3], +m[2] - 1, +m[1]);
-  d.setDate(d.getDate() + o.prazoDias);
+  d.setDate(d.getDate() + (+o.prazoDias));
   return d;
 }
-function pillPrazo(o) {
-  const v = vencimento(o);
-  if (!v) return '';
+function diasPrazo(o) {
+  const v = vencimento(o); if (!v) return null;
   const hoje = new Date(); hoje.setHours(0, 0, 0, 0);
-  const dias = Math.round((v - hoje) / 864e5);
-  const cls = dias <= 1 ? 'bad' : dias <= 2 ? 'warn' : 'pend';
-  const dm = `${pad2(v.getDate())}/${pad2(v.getMonth() + 1)}`;
-  const txt = dias < 0 ? `Venceu ${dm}` : dias === 0 ? 'Vence hoje' : dias === 1 ? 'Vence amanhã' : `Vence ${dm}`;
-  return `<span class="pill ${cls}">${txt}</span>`;
+  return Math.round((v - hoje) / 864e5);
 }
+function textoPrazo(o) {
+  const v = vencimento(o), dias = diasPrazo(o); if (!v) return '';
+  const dm = `${pad2(v.getDate())}/${pad2(v.getMonth() + 1)}`;
+  return dias < 0 ? `Venceu ${dm}` : dias === 0 ? 'Vence hoje' : dias === 1 ? 'Vence amanhã' : `Vence ${dm}`;
+}
+function pillPrazo(o) {
+  const dias = diasPrazo(o); if (dias == null) return '';
+  return `<span class="pill ${dias <= 1 ? 'bad' : dias <= 2 ? 'warn' : 'pend'}">${textoPrazo(o)}</span>`;
+}
+/* identificação curta: "Apto 104" + logradouro + bairro, tirada do endereço da OS */
+function partesEnd(o) {
+  const e = (o.endereco || '').trim(), i = e.lastIndexOf(' - ');
+  const antes = i > 0 ? e.slice(0, i) : e, bairro = i > 0 ? e.slice(i + 3).trim() : '';
+  const m = antes.match(/^(.*),\s*(\S+)$/);
+  const num = m && m[2] !== '0' ? m[2] : '', log = (m ? m[1] : antes).trim();
+  return { log, num, bairro };
+}
+function tituloOS(o) {
+  if (o.apelido) return o.apelido;
+  const p = partesEnd(o);
+  if (!p.log) return 'Endereço a completar';
+  if (o.tipo === 'apartamento' && p.num) return `Apto ${p.num} · ${p.log}`;
+  return p.num ? `${p.log}, ${p.num}` : p.log;
+}
+const telDigitos = o => (o.telefone || '').replace(/\D/g, '');
+const linkMapa = o => 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent([o.endereco, o.cidade, o.uf, o.cep].filter(Boolean).join(', '));
 
 /* ---------- formulário de apartamento ---------- */
 const PAD = ['Mínimo', 'Baixo', 'Normal/Baixo', 'Normal', 'Normal/Alto', 'Alto', 'Luxo'];
@@ -104,7 +127,7 @@ const PISO = ['Cerâmica', 'Porcelanato', 'Cimento liso', 'Outro'];
 const INFRA = ['Água', 'Esgoto', 'Energia', 'Telefone', 'Pavimentação', 'Águas pluviais', 'Iluminação pública'];
 const FORM = [
   { t: 'Unidade', fields: [
-    { k: 'andar', q: 'Andar', type: 'nums', items: ['Andar'] },
+    { k: 'andar', q: 'Andar', hint: '0 = térreo', type: 'ints', items: ['Andar'], req: true },
     { k: 'cobertura', q: 'Apartamento de cobertura?', type: 'one', o: ['Não', 'Sim'], d: 'Não' },
     { k: 'posicao', q: 'Posição no prédio', type: 'one', o: ['Frente/Canto', 'Frente/Meio', 'Fundo/Canto', 'Fundo/Meio', 'Lateral'] },
     { k: 'ocupacao', q: 'Ocupação', type: 'one', o: ['Ocupado', 'Vago'] },
@@ -119,20 +142,20 @@ const FORM = [
     { k: 'janelas', q: 'Janelas', type: 'one', o: ESQ },
     { k: 'pintint', q: 'Pintura interna', type: 'one', o: PINT },
     { k: 'pintext', q: 'Pintura externa', type: 'one', o: PINT },
-    { k: 'quadro', q: 'Quadro elétrico', hint: 'disjuntores', type: 'one', o: ['2', '3', '4', 'Mais de 4'] },
+    { k: 'quadro', q: 'Disjuntores no quadro elétrico', type: 'one', o: ['0', '1', '2', '3', '4', 'Mais de 4'] },
     { k: 'padrao', q: 'Padrão de acabamento', type: 'one', o: PAD },
     { k: 'conserv', q: 'Estado de conservação', type: 'one', o: CONS }] },
   { t: 'Cômodos', fields: [
-    { k: 'divisao', q: 'Divisão interna', type: 'nums', items: ['Quartos', 'Salas', 'Cozinha', 'Banheiros sociais', 'Banheiros privativos', 'Lavabos', 'Área de serviço', 'Varanda/sacada', 'Banheiro de serviço', 'Quarto de empregada', 'Hall/circulação', 'Armários completos'] },
+    { k: 'divisao', q: 'Divisão interna', type: 'nums', req: true, items: ['Quartos', 'Salas', 'Cozinha', 'Banheiros sociais', 'Banheiros privativos', 'Lavabos', 'Área de serviço', 'Varanda/sacada', 'Banheiro de serviço', 'Quarto de empregada', 'Hall/circulação', 'Armários completos'] },
     { k: 'garagem', q: 'Garagem', type: 'nums', items: ['Vagas cobertas', 'Vagas descobertas'] },
     { k: 'compl', q: 'Complementares', type: 'nums', items: ['Ar-condicionado', 'Escaninho'] },
     { k: 'outro', q: 'Outro cômodo', hint: 'se não estiver na lista', type: 'text', ph: 'Ex.: 1 área gourmet' }] },
   { t: 'Prédio', copy: true, fields: [
-    { k: 'predio', q: 'Números do prédio', type: 'nums', items: ['Pavimentos', 'Apartamentos por andar', 'Elevadores'] },
-    { k: 'uso', q: 'Uso do prédio', type: 'one', o: ['Residencial', 'Comercial', 'Misto'] },
+    { k: 'predio', q: 'Números do prédio', type: 'ints', items: ['Pavimentos', 'Aptos por andar', 'Elevadores'], d: [null, null, 0], req: true },
+    { k: 'uso', q: 'Uso do prédio', type: 'one', o: ['Residencial', 'Comercial', 'Misto'], d: 'Residencial' },
     { k: 'idade', q: 'Idade estimada', type: 'one', o: ['Até 2 anos', '2 a 5', '5 a 10', '10 a 20', 'Mais de 20'] },
-    { k: 'ppadrao', q: 'Padrão do prédio', type: 'one', o: PAD },
-    { k: 'pconserv', q: 'Conservação do prédio', type: 'one', o: CONS },
+    { k: 'ppadrao', q: 'Padrão do prédio', hint: 'começa igual ao da unidade', type: 'one', o: PAD },
+    { k: 'pconserv', q: 'Conservação do prédio', hint: 'começa igual à da unidade', type: 'one', o: CONS },
     { k: 'situacao', q: 'Situação na quadra', type: 'one', o: ['Meio de quadra', 'Esquina', 'Quadra inteira'] },
     { k: 'cota', q: 'Nível em relação à rua', type: 'one', o: ['Abaixo', 'Mesmo nível', 'Acima'] },
     { k: 'vista', q: 'Vista', type: 'one', o: ['Favorável', 'Sem influência', 'Desfavorável'], d: 'Sem influência' }] },
@@ -145,33 +168,34 @@ const FORM = [
     { k: 'garantia', q: 'Pode ser aceito como garantia?', type: 'one', o: ['Sim', 'Não'] },
     { k: 'obs', q: 'Observações para o escritório', type: 'area', ph: 'Opcional' }] },
 ];
+const CAMPOS = FORM.flatMap(s => s.fields);
 const CAMPOS_PREDIO = FORM.filter(s => s.copy).flatMap(s => s.fields.map(f => f.k));
+const ESPELHO = { padrao: 'ppadrao', conserv: 'pconserv' };
 function respPadrao() {
   const r = {};
-  FORM.forEach(s => s.fields.forEach(f => {
+  CAMPOS.forEach(f => {
     if (f.type === 'nums') r[f.k] = f.items.map(() => 0);
+    else if (f.type === 'ints') r[f.k] = (f.d || f.items.map(() => null)).slice();
     else if (f.type === 'many') r[f.k] = (f.d || []).slice();
     else r[f.k] = f.d || '';
-  }));
+  });
   return r;
 }
+function ajustarResp(o) {
+  const base = respPadrao(), r = o.resp || {};
+  CAMPOS.forEach(f => { if (!(f.k in r)) r[f.k] = base[f.k]; if ((f.type === 'ints' || f.type === 'nums') && !Array.isArray(r[f.k])) r[f.k] = base[f.k]; });
+  o.resp = r;
+}
 const visivel = (f, r) => !f.showIf || f.showIf(r);
-const obrig = (s, r) => s.fields.filter(f => f.type === 'one' && visivel(f, r));
-const feitas = (s, r) => obrig(s, r).filter(f => r[f.k]);
+const obrig = (s, r) => s.fields.filter(f => (f.type === 'one' || f.req) && visivel(f, r));
+const respondido = (f, r) => f.type === 'ints' ? (r[f.k] || []).every(v => !vazio(v)) : f.type === 'nums' ? (r[f.k] || []).some(v => v > 0) : !!r[f.k];
+const feitas = (s, r) => obrig(s, r).filter(f => respondido(f, r));
+function progresso(o) {
+  const tot = FORM.reduce((n, s) => n + obrig(s, o.resp).length, 0), ok = FORM.reduce((n, s) => n + feitas(s, o.resp).length, 0);
+  return { tot, ok, pct: tot ? Math.round(ok / tot * 100) : 0 };
+}
 
-/* ---------- fotos ---------- */
-const CATS = [
-  { id: 'fachada', n: 'Fachada' },
-  { id: 'rua', n: 'Rua de acesso', hint: 'os dois sentidos' },
-  { id: 'selfie', n: 'Selfie em frente ao imóvel', curto: 'Selfie', hint: 'fora do laudo', selfie: true },
-  { id: 'ident', n: 'Identificação', hint: 'placa, número da porta' },
-  { id: 'comum', n: 'Áreas comuns', hint: 'mínimo 2', comum: true },
-  { id: 'sala', n: 'Sala' }, { id: 'quarto', n: 'Quartos' }, { id: 'banheiro', n: 'Banheiro' },
-  { id: 'cozinha', n: 'Cozinha' }, { id: 'servico', n: 'Área de serviço' },
-  { id: 'problema', n: 'Problema encontrado', curto: 'Problema' }, { id: 'outra', n: 'Outras' },
-];
-const cat = id => CATS.find(c => c.id === id) || CATS[CATS.length - 1];
-
+/* ---------- GPS e movimento ---------- */
 let gps = null, gpsWatch = null;
 function ligarGps() {
   if (gpsWatch != null || !navigator.geolocation) return;
@@ -180,18 +204,13 @@ function ligarGps() {
     pintarGps();
   }, () => pintarGps(), { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 });
 }
-const textoGps = () => gps ? `GPS ±${Math.round(gps.acc)} m` : 'Sem GPS ainda';
 const coordStr = g => `${Math.abs(g.lat).toFixed(8)}${g.lat < 0 ? 'S' : 'N'} ${Math.abs(g.lon).toFixed(8)}${g.lon < 0 ? 'W' : 'E'}`;
-function pintarGps() {
-  const a = $('#gpsline'); if (a) a.textContent = gps ? `${textoGps()} · ${coordStr(gps)}` : 'Aguardando o GPS. Fotos sem coordenadas ficam marcadas.';
-  const b = $('#camgps'); if (b) b.textContent = textoGps();
-}
+const textoGps = () => gps ? `GPS ±${Math.round(gps.acc)} m · ${coordStr(gps)}` : 'Aguardando o GPS. Fotos sem coordenadas ficam marcadas.';
+function pintarGps() { document.querySelectorAll('.gpstxt, #camgps').forEach(e => e.textContent = textoGps()); }
 function gms(v, pos, neg) {
   const a = Math.abs(v), g = Math.floor(a), mf = (a - g) * 60, m = Math.floor(mf), s = (mf - m) * 60;
   return `${v < 0 ? neg : pos} ${g}° ${pad2(m)}' ${s.toFixed(3).replace('.', ',')}"`;
 }
-
-/* movimento do aparelho no instante da foto */
 const mov = [];
 window.addEventListener('devicemotion', e => {
   const r = e.rotationRate || {}, a = e.acceleration || {};
@@ -205,6 +224,7 @@ function movimentoDesde(t0) {
 }
 const LIM_ROT = 45, LIM_ACC = 3, LIM_NITIDEZ = 26;
 
+/* ---------- fotos ---------- */
 function nitidez(src, W, H, mascara) {
   const w = 800, h = Math.max(2, Math.round(800 * H / W)), c = document.createElement('canvas');
   c.width = w; c.height = h;
@@ -228,8 +248,7 @@ async function abrirImagem(blob) {
   return new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = URL.createObjectURL(blob); });
 }
 const paraBlob = (c, q) => new Promise(r => c.toBlob(r, 'image/jpeg', q));
-
-async function carimbarEGravar(blob, o, catId, extra = {}) {
+async function carimbarEGravar(blob, o, extra = {}) {
   const img = await abrirImagem(blob);
   const iw = img.width || img.naturalWidth, ih = img.height || img.naturalHeight;
   const k = Math.min(1, 2000 / Math.max(iw, ih)), W = Math.round(iw * k), H = Math.round(ih * k);
@@ -251,12 +270,11 @@ async function carimbarEGravar(blob, o, catId, extra = {}) {
   });
   const tc = document.createElement('canvas'), tk = 240 / Math.max(W, H);
   tc.width = Math.round(W * tk); tc.height = Math.round(H * tk); tc.getContext('2d').drawImage(c, 0, 0, tc.width, tc.height);
-  const mv = extra.mov || null;
-  const motivos = [];
+  const mv = extra.mov || null, motivos = [];
   if (mv && (mv.rot > LIM_ROT || mv.acc > LIM_ACC)) motivos.push('aparelho em movimento');
   if (nit < LIM_NITIDEZ) motivos.push('imagem sem nitidez');
   const f = {
-    id: uid(), osId: o.id, cat: catId, t: agora.getTime(), lat: pos && pos.lat, lon: pos && pos.lon, acc: pos && pos.acc,
+    id: uid(), osId: o.id, selfie: !!extra.selfie, t: agora.getTime(), lat: pos && pos.lat, lon: pos && pos.lon, acc: pos && pos.acc,
     w: W, h: H, nitidez: nit, mov: mv, suspeita: motivos.join(' e '), semGps: !pos,
     blob: await paraBlob(c, 0.86), thumb: await paraBlob(tc, 0.7),
   };
@@ -264,53 +282,93 @@ async function carimbarEGravar(blob, o, catId, extra = {}) {
   if (img.close) img.close();
   return f;
 }
+const ehSelfie = f => !!(f.selfie || f.cat === 'selfie');
+function contasFotos(fotos) {
+  const laudo = fotos.filter(f => !f.suspeita && !ehSelfie(f)).length;
+  const susp = fotos.filter(f => f.suspeita).length, semGps = fotos.filter(f => f.semGps).length, selfie = fotos.some(ehSelfie);
+  const falta = [];
+  if (laudo < 6) falta.push(`${6 - laudo} para o mínimo de 6`);
+  if (susp) falta.push(`${susp} para conferir`);
+  return { total: fotos.length, ok: !falta.length, falta, semGps, selfie };
+}
 
-/* ---------- estado e navegação ---------- */
-const S = { view: 'list', os: null, sec: 0, fotos: [], modo: localStorage.getItem('modoFoto') || 'app', urls: [] };
+/* ---------- estado, navegação e retomada ---------- */
+const S = { v: 'list', id: null, tab: 'dados', sec: 0, os: null, fotos: [], editando: false, modo: localStorage.getItem('modoFoto') || 'app', urls: [] };
 const app = $('#app');
+const TABS = ['dados', 'form', 'fotos', 'enviar'];
 let toastT;
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 2600); }
-async function salvarOS() { S.os.alterada = Date.now(); await DB.put('os', S.os); }
-async function ir(view, id) {
-  if (id) { S.os = await DB.get('os', id); if (!S.os.resp || !Object.keys(S.os.resp).length) S.os.resp = respPadrao(); }
-  if (S.os && view !== 'list') S.fotos = (await DB.fotosDe(S.os.id)).sort((a, b) => a.t - b.t);
-  S.view = view;
-  if (view === 'fotos') ligarGps();
+async function salvarOS() { S.os.alterada = Date.now(); await DB.put('os', S.os); lembrar(); }
+const hashDe = st => st.v === 'os' ? `#os/${st.id}/${st.tab}/${st.sec}` : '#';
+function lerHash() {
+  const m = location.hash.match(/^#os\/([^/]+)\/(\w+)\/(\d+)/);
+  return m && TABS.includes(m[2]) ? { v: 'os', id: m[1], tab: m[2], sec: Math.min(FORM.length - 1, +m[3]) } : { v: 'list' };
+}
+function lembrar() {
+  try { if (S.v === 'os') localStorage.setItem('ultimo', JSON.stringify({ id: S.id, tab: S.tab, sec: S.sec, t: Date.now() })); } catch (e) { /* sem armazenamento */ }
+}
+function ultimo() { try { return JSON.parse(localStorage.getItem('ultimo') || 'null'); } catch (e) { return null; } }
+/* modo: 'push' cria passo no histórico (lista → OS), 'replace' troca o atual (abas e blocos), 'none' só desenha */
+async function ir(st, modo = 'replace') {
+  if (st.v === 'os') {
+    if (!S.os || S.os.id !== st.id) { const o = await DB.get('os', st.id); if (!o) return ir({ v: 'list' }, 'replace'); ajustarResp(o); S.os = o; S.editando = false; }
+    S.fotos = (await DB.fotosDe(st.id)).sort((a, b) => a.t - b.t);
+    Object.assign(S, { v: 'os', id: st.id, tab: st.tab || 'dados', sec: st.sec || 0 });
+    ligarGps();
+  } else { S.v = 'list'; S.id = null; S.os = null; S.fotos = []; }
+  const hst = { v: S.v, id: S.id, tab: S.tab, sec: S.sec, dentro: modo === 'push' || !!(history.state && history.state.dentro && S.v === 'os') };
+  if (modo === 'push') history.pushState(hst, '', hashDe(hst)); else if (modo === 'replace') history.replaceState(hst, '', hashDe(hst));
+  lembrar();
   await pintar();
   window.scrollTo(0, 0);
 }
+function voltarLista() { if (history.state && history.state.dentro) history.back(); else ir({ v: 'list' }, 'replace'); }
+window.addEventListener('popstate', async () => {
+  if (!$('#cam').hidden) { await fecharCamInterno(); return; }
+  if (!$('#viewer').hidden) { $('#viewer').hidden = true; $('#viewer').innerHTML = ''; }
+  await ir(lerHash(), 'none');
+});
 function limparUrls() { S.urls.forEach(u => URL.revokeObjectURL(u)); S.urls = []; }
 const url = b => { const u = URL.createObjectURL(b); S.urls.push(u); return u; };
-const bar = (titulo, sub, voltar) => `<div class="appbar">${voltar ? `<button class="back" data-ir="${voltar}" aria-label="Voltar">‹</button>` : ''}<div style="min-width:0"><h2>${esc(titulo)}</h2><div class="sub">${esc(sub || '')}</div></div></div>`;
 const curtoOS = o => { const m = (o.numero || '').match(/(\d{6,})\s*\//); return m ? m[1].replace(/^0+/, '') : (o.numero || 'sem número'); };
 const rotTipo = t => ({ apartamento: 'Apartamento', casa: 'Casa', lote: 'Lote' }[t] || t);
+const NOME_TAB = { dados: 'Dados', form: 'Formulário', fotos: 'Fotos', enviar: 'Enviar' };
 
 async function pintar() {
   limparUrls();
-  const v = S.view;
-  if (v === 'list') return pintarLista();
-  if (v === 'os') return pintarOS();
-  if (v === 'editar') return pintarEditar();
-  if (v === 'form') return pintarForm();
-  if (v === 'fotos') return pintarFotos();
-  if (v === 'revisao') return pintarRevisao();
+  if (S.v === 'list') return pintarLista();
+  if (S.tab === 'form') return pintarForm();
+  if (S.tab === 'fotos') return pintarFotos();
+  if (S.tab === 'enviar') return pintarEnviar();
+  return pintarDados();
 }
 
-/* ---------- lista ---------- */
+/* ---------- painel inicial ---------- */
 async function pintarLista() {
   const todas = (await DB.all('os')).sort((a, b) => (vencimento(a) || 9e15) - (vencimento(b) || 9e15));
-  const abertas = todas.filter(o => o.status !== 'concluida'), feitasL = todas.filter(o => o.status === 'concluida');
-  const cartao = o => `<button class="card" data-abrir="${o.id}"><div class="body">
-    <div class="top"><span class="os">OS …${esc(curtoOS(o))}</span><span class="tipo">${esc(rotTipo(o.tipo))}</span></div>
-    <h3>${esc(o.endereco || 'Endereço a completar')}</h3><div class="addr">${esc([o.cidade, o.uf].filter(Boolean).join(' - '))}</div>
-    <div class="meta">${o.status === 'concluida' ? '<span class="pill ok">Concluída</span>' : pillPrazo(o) + `<span class="pill pend">${o.status === 'andamento' ? 'Em andamento' : 'Não iniciada'}</span>`}</div>
-  </div><span class="chev">›</span></button>`;
-  app.innerHTML = bar('Minhas vistorias', `${abertas.length} a fazer · ${VERSAO}`) + `<div class="screen">
-    <div class="rowbtns"><button class="add" id="importar">Importar OS (arquivo TXT)</button><button class="sbtn" id="manual">Nova OS em branco</button>${S.instalar ? '<button class="sbtn" id="instalar">Instalar na tela inicial</button>' : ''}</div>
-    ${todas.length ? '' : '<div class="empty"><b>Nenhuma OS no aparelho</b>Abra o e-mail da convocação, salve o anexo TXT e toque em Importar OS. Dá para escolher vários de uma vez.</div>'}
+  for (const o of todas) { ajustarResp(o); o._fotos = await DB.contarFotos(o.id); }
+  const abertas = todas.filter(o => o.status !== 'concluida'), aEnviar = todas.filter(o => o.status === 'concluida' && !o.enviada), enviadas = todas.filter(o => o.status === 'concluida' && o.enviada);
+  const urgentes = abertas.filter(o => { const d = diasPrazo(o); return d != null && d <= 1; }).length;
+  const u = ultimo(), cont = u && todas.find(o => o.id === u.id && o.status === 'andamento');
+  const cartao = o => {
+    const p = partesEnd(o), pr = progresso(o), tel = telDigitos(o);
+    return `<div class="card"><button class="cmain" data-abrir="${o.id}">
+      <div class="top"><span class="os">OS …${esc(curtoOS(o))} · ${esc(rotTipo(o.tipo))}</span><span>${o.status === 'concluida' ? `<span class="pill ${o.enviada ? 'ok' : 'warn'}">${o.enviada ? 'Enviada' : 'Falta enviar'}</span>` : pillPrazo(o)}</span></div>
+      <h3>${esc(tituloOS(o))}</h3>
+      <div class="addr">${esc([p.bairro, o.cidade].filter(Boolean).join(' · '))}</div>
+      ${o.contato ? `<div class="who">Contato: <b>${esc(o.contato)}</b></div>` : ''}
+      <div class="prog">${o.status === 'nova' ? 'Não iniciada' : `Formulário ${pr.pct}% · ${o._fotos} foto${o._fotos === 1 ? '' : 's'}`}</div>
+    </button><div class="cacts">${tel ? `<a href="tel:${tel}">Ligar</a><a href="https://wa.me/55${tel}" target="_blank" rel="noopener">WhatsApp</a>` : ''}<a href="${linkMapa(o)}" target="_blank" rel="noopener">Mapa</a></div></div>`;
+  };
+  app.innerHTML = `<div class="appbar"><div class="tit"><h2>Minhas vistorias</h2><div class="sub">${VERSAO} · dados gravados neste aparelho</div></div></div><div class="screen">
+    ${todas.length ? `<div class="tiles"><div class="tile"><div class="n">${abertas.length}</div><div class="l">A fazer</div></div><div class="tile ${urgentes ? 'alert' : ''}"><div class="n">${urgentes}</div><div class="l">Vencem até amanhã</div></div><div class="tile ${aEnviar.length ? 'alert' : ''}"><div class="n">${aEnviar.length}</div><div class="l">Falta enviar</div></div></div>` : ''}
+    ${cont ? `<button class="cont" data-continuar="1"><b>Continuar: ${esc(tituloOS(cont))}</b><small>Parou em ${NOME_TAB[u.tab] || 'Dados'}${u.tab === 'form' ? ' · ' + FORM[u.sec].t : ''}</small></button>` : ''}
+    ${todas.length ? '' : '<div class="empty"><b>Nenhuma OS no aparelho</b>Salve o anexo TXT da convocação e toque em Importar OS. Dá para escolher vários de uma vez.</div>'}
     ${abertas.length ? '<div class="sectlabel">A fazer</div>' + abertas.map(cartao).join('') : ''}
-    ${feitasL.length ? '<div class="sectlabel">Concluídas</div>' + feitasL.map(cartao).join('') : ''}
-    <p class="hint">Tudo fica gravado só neste aparelho. Depois de concluir, envie o pacote ao escritório antes de limpar os dados do navegador.</p></div>`;
+    ${aEnviar.length ? '<div class="sectlabel">Concluídas, falta enviar</div>' + aEnviar.map(cartao).join('') : ''}
+    ${enviadas.length ? '<div class="sectlabel">Enviadas</div>' + enviadas.map(cartao).join('') : ''}
+    <div class="rowbtns"><button class="add" id="importar">Importar OS (arquivo TXT)</button><button class="sbtn" id="manual">Nova OS em branco</button>${S.instalar ? '<button class="sbtn" id="instalar">Instalar na tela inicial</button>' : ''}</div>
+  </div>`;
 }
 async function importarArquivos(files) {
   let ok = 0, rep = 0, ruim = 0;
@@ -325,53 +383,43 @@ async function importarArquivos(files) {
   pintar();
 }
 
-/* ---------- OS ---------- */
-function progresso(o) {
-  const tot = FORM.reduce((n, s) => n + obrig(s, o.resp).length, 0), ok = FORM.reduce((n, s) => n + feitas(s, o.resp).length, 0);
-  return { tot, ok };
+/* ---------- área de trabalho da OS: cabeçalho fixo + abas embaixo ---------- */
+const SVG_CAM = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></svg>';
+function cabecalho() {
+  const o = S.os, p = partesEnd(o), tel = telDigitos(o);
+  const sub = [o.contato || 'sem contato', p.bairro, textoPrazo(o)].filter(Boolean).join(' · ');
+  return `<div class="appbar"><button class="back" id="voltar" aria-label="Voltar para a lista">‹</button><div class="tit"><h2>${esc(tituloOS(o))}</h2><div class="sub">${esc(sub)}</div></div>${tel ? `<a class="call" href="tel:${tel}" aria-label="Ligar para ${esc(o.contato || 'o contato')}">Ligar</a>` : ''}</div>`;
 }
-function contasFotos(fotos) {
-  const boas = fotos.filter(f => !f.suspeita);
-  const laudo = boas.filter(f => !cat(f.cat).selfie).length, comum = boas.filter(f => cat(f.cat).comum).length;
-  const susp = fotos.filter(f => f.suspeita).length, semGps = fotos.filter(f => f.semGps).length;
-  const falta = [];
-  if (laudo < 6) falta.push(`${6 - laudo} para o mínimo de 6`);
-  if (comum < 2) falta.push(`${2 - comum} de área comum`);
-  if (susp) falta.push(`${susp} para conferir`);
-  return { total: fotos.length, ok: !falta.length, falta, semGps };
+function abas() {
+  const p = progresso(S.os), n = S.fotos.length;
+  const t = (id, rot, sm) => `<button class="t" data-tab="${id}" aria-current="${S.tab === id}">${rot}<small>${sm}</small></button>`;
+  return `<nav class="tabs"><div>${t('dados', 'Dados', 'da OS')}${t('form', 'Formulário', `<span id="tabprog">${p.ok}/${p.tot}</span>`)}<button class="fab" id="fab" aria-label="Tirar foto">${SVG_CAM}</button>${t('fotos', 'Fotos', n)}${t('enviar', 'Enviar', S.os.status === 'concluida' ? (S.os.enviada ? 'enviada' : 'concluída') : 'revisar')}</div></nav>`;
 }
-function pintarOS() {
-  const o = S.os, p = progresso(o), cf = contasFotos(S.fotos), tel = (o.telefone || '').replace(/\D/g, '');
-  const mapa = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent([o.endereco, o.cidade, o.uf, o.cep].filter(Boolean).join(', '));
-  app.innerHTML = bar(`OS …${curtoOS(o)}`, `${rotTipo(o.tipo)}${o.atividade ? ' · ' + o.atividade : ''}`, 'list') + `<div class="screen">
-    <div class="meta" style="margin:0 0 10px">${pillPrazo(o)}${o.status === 'concluida' ? '<span class="pill ok">Concluída</span>' : ''}</div>
-    <div class="hero">
-      <div class="kv"><div class="k">Contato</div><div class="v">${esc(o.contato || '—')}${tel ? ` · <a href="tel:${tel}">${esc(o.telefone)}</a> · <a href="https://wa.me/55${tel}" target="_blank" rel="noopener">WhatsApp</a>` : ''}</div></div>
-      <div class="kv"><div class="k">Cliente</div><div class="v">${esc(o.cliente || '—')}</div></div>
-      <div class="kv"><div class="k">Endereço</div><div class="v">${esc(o.endereco || '—')}<br>${esc([o.cidade, o.uf].filter(Boolean).join(' - '))}${o.cep ? ' · ' + esc(o.cep) : ''}<br><a href="${mapa}" target="_blank" rel="noopener">Abrir no mapa</a></div></div>
-      ${o.condominio ? `<div class="kv"><div class="k">Condomínio</div><div class="v">${esc(o.condominio)}</div></div>` : ''}
-      <div class="kv"><div class="k">Matrícula</div><div class="v">${esc(o.matricula || '—')}</div></div>
-      ${o.correspondente ? `<div class="kv"><div class="k">Corresp.</div><div class="v">${esc(o.correspondente)}</div></div>` : ''}
-      ${o.recado ? `<div class="kv"><div class="k">Recado</div><div class="v">${esc(o.recado)}</div></div>` : ''}
-    </div>
-    <div class="steps">
-      <button class="step ${p.ok === p.tot ? 'full' : ''}" data-ir="form"><span class="n">1</span><span><b>Formulário</b><small>${p.ok} de ${p.tot} respostas</small></span></button>
-      <button class="step ${cf.ok ? 'full' : ''}" data-ir="fotos"><span class="n">2</span><span><b>Fotos</b><small>${cf.total} foto${cf.total === 1 ? '' : 's'}${cf.ok ? ' · mínimo atendido' : ' · falta ' + cf.falta.join(', ')}</small></span></button>
-      <button class="step" data-ir="revisao"><span class="n">3</span><span><b>Revisar e enviar</b><small>Confere o que falta e monta o pacote do escritório</small></span></button>
-    </div>
-    <div class="rowbtns"><button class="sbtn" data-ir="editar">Corrigir dados da OS</button><button class="sbtn danger" id="excluir">Excluir OS</button></div>
-  </div>`;
-}
-function pintarEditar() {
-  const o = S.os, c = (k, rot, tipo = 'text') => `<label class="f" for="e-${k}">${rot}</label><input type="${tipo}" id="e-${k}" data-campo="${k}" value="${esc(o[k] || '')}">`;
-  app.innerHTML = bar('Dados da OS', 'Corrija o que veio incompleto no TXT', 'os') + `<div class="screen">
-    <label class="f" for="e-tipo">Tipo de imóvel</label>
-    <select id="e-tipo" data-campo="tipo"><option value="apartamento">Apartamento</option><option value="casa" disabled>Casa (em breve)</option><option value="lote" disabled>Lote (em breve)</option></select>
-    ${c('numero', 'Número da OS')}${c('endereco', 'Endereço')}${c('condominio', 'Nome do condomínio')}${c('cidade', 'Cidade (vai no carimbo da foto)')}${c('uf', 'UF')}${c('cep', 'CEP')}
-    ${c('contato', 'Nome do contato')}${c('telefone', 'Telefone do contato', 'tel')}${c('cliente', 'Cliente')}${c('matricula', 'Matrícula')}${c('dataOS', 'Data da OS (dd/mm/aaaa)')}
-    <label class="f" for="e-recado">Recado do escritório</label><textarea id="e-recado" data-campo="recado">${esc(o.recado || '')}</textarea>
-  </div><div class="bottombar"><div><button class="btn primary" data-ir="os">Pronto</button></div></div>`;
-  $('#e-tipo').value = o.tipo;
+function pintarDados() {
+  const o = S.os, tel = telDigitos(o);
+  let corpo;
+  if (S.editando) {
+    const c = (k, rot, tipo = 'text') => `<label class="f" for="e-${k}">${rot}</label><input type="${tipo}" id="e-${k}" data-campo="${k}" value="${esc(o[k] || '')}">`;
+    corpo = `<label class="f" for="e-tipo">Tipo de imóvel</label>
+      <select id="e-tipo" data-campo="tipo"><option value="apartamento">Apartamento</option><option value="casa" disabled>Casa (em breve)</option><option value="lote" disabled>Lote (em breve)</option></select>
+      ${c('apelido', 'Nome curto no cabeçalho (opcional, ex.: Apto 104 Bl B)')}${c('endereco', 'Endereço')}${c('condominio', 'Nome do condomínio')}${c('cidade', 'Cidade (vai no carimbo da foto)')}${c('uf', 'UF')}${c('cep', 'CEP')}
+      ${c('contato', 'Nome do contato')}${c('telefone', 'Telefone do contato', 'tel')}${c('cliente', 'Cliente')}${c('matricula', 'Matrícula')}${c('numero', 'Número da OS')}${c('dataOS', 'Data da OS (dd/mm/aaaa)')}${c('prazoDias', 'Prazo em dias')}
+      <label class="f" for="e-recado">Recado do escritório</label><textarea id="e-recado" data-campo="recado">${esc(o.recado || '')}</textarea>
+      <div class="rowbtns"><button class="add" id="fimedicao">Pronto</button></div>`;
+  } else {
+    const kv = (k, v) => v ? `<div class="kv"><div class="k">${k}</div><div class="v">${v}</div></div>` : '';
+    corpo = `${o.recado ? `<div class="box" style="margin:0 0 12px"><b>Recado do escritório</b><br>${esc(o.recado)}</div>` : ''}
+      <div class="hero">
+        ${kv('Contato', `${esc(o.contato || '—')}${tel ? `<br><a href="tel:${tel}">${esc(o.telefone)}</a> · <a href="https://wa.me/55${tel}" target="_blank" rel="noopener">WhatsApp</a>` : ''}`)}
+        ${kv('Endereço', `${esc(o.endereco || '—')}<br>${esc([o.cidade, o.uf].filter(Boolean).join(' - '))}${o.cep ? ' · ' + esc(o.cep) : ''}<br><a href="${linkMapa(o)}" target="_blank" rel="noopener">Abrir no mapa</a>`)}
+        ${kv('Condomínio', esc(o.condominio))}${kv('Cliente', esc(o.cliente))}${kv('Matrícula', esc(o.matricula))}
+        ${kv('OS', `${esc(o.numero || '—')}${o.atividade ? ' · ' + esc(o.atividade) : ''}${o.dataOS ? '<br>Emitida em ' + esc(o.dataOS) : ''}${textoPrazo(o) ? ' · ' + textoPrazo(o) : ''}`)}
+        ${kv('Corresp.', esc(o.correspondente))}${kv('Agência', esc(o.agencia))}
+      </div>
+      <div class="rowbtns"><button class="add" data-tab="form">${o.status === 'nova' ? 'Começar a vistoria' : 'Continuar o formulário'}</button><button class="sbtn" id="editar">Corrigir dados</button><button class="sbtn danger" id="excluir">Excluir OS</button></div>`;
+  }
+  app.innerHTML = cabecalho() + `<div class="screen">${corpo}</div>` + abas();
+  if (S.editando) $('#e-tipo').value = o.tipo;
 }
 
 /* ---------- formulário ---------- */
@@ -382,72 +430,93 @@ function htmlCampo(f, r) {
     const on = o => f.type === 'one' ? r[f.k] === o : (r[f.k] || []).includes(o);
     return `<div class="qblock"><div class="q">${esc(f.q)}${h}</div><div class="opts">${f.o.map(o => `<button class="opt" data-k="${f.k}" data-o="${esc(o)}" aria-pressed="${on(o)}">${esc(o)}</button>`).join('')}</div></div>`;
   }
+  if (f.type === 'ints') {
+    const v = r[f.k] || [];
+    return `<div class="qblock">${f.items.length > 1 ? `<div class="q">${esc(f.q)}</div>` : ''}<div class="intgrid">${f.items.map((nm, i) => `<label class="int"><span>${esc(nm)}${f.items.length === 1 && f.hint ? ' · ' + esc(f.hint) : ''}</span><input type="number" inputmode="numeric" min="0" max="300" data-k="${f.k}" data-i="${i}" value="${vazio(v[i]) ? '' : v[i]}" placeholder="—"></label>`).join('')}</div>${f.k === 'predio' ? '<div class="derived" id="unidades"></div>' : ''}</div>`;
+  }
   if (f.type === 'nums') {
     const v = r[f.k] || [];
-    let extra = '';
-    if (f.k === 'predio') extra = `<div class="derived">Unidades no prédio: <b>${v[0] && v[1] ? v[0] * v[1] : '—'}</b></div>`;
-    return `<div class="qblock">${f.items.length > 1 ? `<div class="q">${esc(f.q)}</div>` : ''}<div class="numgrid">${f.items.map((nm, i) => `<div class="num ${v[i] > 0 ? 'on' : ''}"><span class="nm">${esc(nm)}</span><button data-k="${f.k}" data-i="${i}" data-d="-1" aria-label="Menos ${esc(nm)}">−</button><span class="val">${v[i] || 0}</span><button data-k="${f.k}" data-i="${i}" data-d="1" aria-label="Mais ${esc(nm)}">+</button></div>`).join('')}</div>${extra}</div>`;
+    return `<div class="qblock"><div class="q">${esc(f.q)}</div><div class="numgrid">${f.items.map((nm, i) => `<div class="num ${v[i] > 0 ? 'on' : ''}"><span class="nm">${esc(nm)}</span><button data-k="${f.k}" data-i="${i}" data-d="-1" aria-label="Menos ${esc(nm)}">−</button><span class="val">${v[i] || 0}</span><button data-k="${f.k}" data-i="${i}" data-d="1" aria-label="Mais ${esc(nm)}">+</button></div>`).join('')}</div></div>`;
   }
   if (f.type === 'text') return `<div class="qblock"><div class="q"><label for="i-${f.k}">${esc(f.q)}</label>${h}</div><input type="text" id="i-${f.k}" data-k="${f.k}" placeholder="${esc(f.ph || '')}" value="${esc(r[f.k] || '')}"></div>`;
   return `<div class="qblock"><div class="q"><label for="i-${f.k}">${esc(f.q)}</label></div><textarea id="i-${f.k}" data-k="${f.k}" placeholder="${esc(f.ph || '')}">${esc(r[f.k] || '')}</textarea></div>`;
 }
 async function fontesCopia() {
   const todas = await DB.all('os');
-  return todas.filter(x => x.id !== S.os.id && x.resp && x.resp.predio && (x.resp.predio[0] || x.resp.uso)).sort((a, b) => (b.alterada || 0) - (a.alterada || 0)).slice(0, 3);
+  return todas.filter(x => x.id !== S.os.id && x.resp && Array.isArray(x.resp.predio) && !vazio(x.resp.predio[0]) && x.resp.predio[0] > 0).sort((a, b) => (b.alterada || 0) - (a.alterada || 0)).slice(0, 3);
+}
+function pintarProgresso() {
+  const o = S.os, r = o.resp, p = progresso(o);
+  const fill = $('.fill'); if (fill) fill.style.width = p.pct + '%';
+  const lab = $('.plab'); if (lab) lab.innerHTML = `<span>${p.ok} de ${p.tot} respostas</span><span>${p.pct}%</span>`;
+  const tp = $('#tabprog'); if (tp) tp.textContent = `${p.ok}/${p.tot}`;
+  document.querySelectorAll('.secnav button').forEach((b, i) => b.classList.toggle('full', obrig(FORM[i], r).length > 0 && feitas(FORM[i], r).length === obrig(FORM[i], r).length));
+  const un = $('#unidades'); if (un) { const v = r.predio || []; un.innerHTML = `Unidades no prédio: <b>${v[0] && v[1] ? v[0] * v[1] : '—'}</b>`; }
 }
 async function pintarForm(manter) {
-  const o = S.os, r = o.resp, s = FORM[S.sec], y = window.scrollY, p = progresso(o);
+  const o = S.os, r = o.resp, s = FORM[S.sec], y = window.scrollY;
   const fontes = s.copy ? await fontesCopia() : [];
-  app.innerHTML = bar(s.t, `OS …${curtoOS(o)} · salvo a cada toque`, 'os') +
-    `<div class="secnav">${FORM.map((x, i) => `<button data-sec="${i}" aria-current="${i === S.sec}" class="${feitas(x, r).length === obrig(x, r).length ? 'full' : ''}">${x.t}</button>`).join('')}</div>
-    <div class="screen"><div class="track"><div class="fill" style="width:${p.ok / p.tot * 100}%"></div></div><div class="plab"><span>${p.ok} de ${p.tot} respostas</span><span>${Math.round(p.ok / p.tot * 100)}%</span></div>
-    ${fontes.map(x => `<button class="copyprev" data-copiar="${x.id}">Copiar Prédio e Condomínio de: ${esc(x.endereco || 'OS …' + curtoOS(x))}</button>`).join('')}
-    ${s.fields.map(f => htmlCampo(f, r)).join('')}</div>
-    <div class="bottombar"><div>${S.sec ? '<button class="btn ghost" id="antes">Anterior</button>' : ''}<button class="btn primary" id="depois">${S.sec === FORM.length - 1 ? 'Ir para as fotos' : 'Próximo: ' + FORM[S.sec + 1].t}</button></div></div>`;
+  const falta = FORM.findIndex((x, i) => i > S.sec && feitas(x, r).length < obrig(x, r).length);
+  const prox = S.sec < FORM.length - 1 ? `<button class="nextsec" id="depois">Próximo bloco: ${FORM[S.sec + 1].t} ›</button>` : `<button class="nextsec" data-tab="enviar">Revisar e enviar ›</button>`;
+  app.innerHTML = cabecalho() +
+    `<div class="secnav">${FORM.map((x, i) => `<button data-sec="${i}" aria-current="${i === S.sec}">${x.t}</button>`).join('')}</div>
+    <div class="screen"><div class="track"><div class="fill"></div></div><div class="plab"></div>
+    ${fontes.map(x => `<button class="copyprev" data-copiar="${x.id}">Copiar Prédio e Condomínio de: ${esc(tituloOS(x))}</button>`).join('')}
+    ${s.fields.map(f => htmlCampo(f, r)).join('')}${prox}</div>` + abas();
+  pintarProgresso();
   window.scrollTo(0, manter ? y : 0);
   const cur = app.querySelector('.secnav [aria-current="true"]'); if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest', inline: 'center' });
+  void falta;
 }
 
 /* ---------- fotos ---------- */
 function pintarFotos() {
   const o = S.os, cf = contasFotos(S.fotos);
-  app.innerHTML = bar('Fotos', `${cf.total} foto${cf.total === 1 ? '' : 's'} · ${cf.ok ? 'mínimo atendido' : 'falta ' + cf.falta.join(', ')}`, 'os') + `<div class="screen">
-    <div class="modebar"><button data-modo="app" aria-pressed="${S.modo === 'app'}">Câmera do app (rápida)</button><button data-modo="aparelho" aria-pressed="${S.modo === 'aparelho'}">Câmera do aparelho</button></div>
-    <div class="gpsline" id="gpsline"></div>
-    ${CATS.map(c => { const fs = S.fotos.filter(f => f.cat === c.id); return `<div class="prow"><div class="head"><span class="nm">${esc(c.n)}${c.hint ? ` <small>· ${esc(c.hint)}</small>` : ''}</span><button class="add" data-foto="${c.id}">+ Foto</button></div><div class="thumbs">${fs.map(f => `<button class="th ${f.suspeita ? 'flag' : ''}" data-ver="${f.id}" aria-label="Ver foto"><img src="${url(f.thumb)}" alt="">${f.suspeita ? '<span class="tag">conferir</span>' : ''}</button>`).join('')}</div></div>`; }).join('')}
-    <p class="hint">Carimbo: ${esc(dataExtenso(new Date()))} · coordenadas · ${esc([o.cidade, o.uf].filter(Boolean).join(' - ') || 'cidade não informada (corrija nos dados da OS)')}</p>
-  </div><div class="bottombar"><div><button class="btn ghost" data-ir="form">Formulário</button><button class="btn primary" data-ir="revisao">Revisar e enviar</button></div></div>`;
+  const grade = S.fotos.map((f, i) => `<button class="th ${f.suspeita ? 'flag' : ''}" data-ver="${f.id}" aria-label="Ver foto ${i + 1}"><img src="${url(f.thumb)}" alt=""><span class="num">${i + 1}</span>${f.suspeita ? '<span class="tag">conferir</span>' : ehSelfie(f) ? '<span class="tag self">selfie</span>' : ''}</button>`).join('');
+  app.innerHTML = cabecalho() + `<div class="screen">
+    <div class="meta" style="margin:0 0 10px"><span class="pill ${cf.ok ? 'ok' : 'warn'}">${cf.total} foto${cf.total === 1 ? '' : 's'}${cf.ok ? ' · mínimo atendido' : ' · falta ' + cf.falta.join(', ')}</span><span class="pill ${cf.selfie ? 'ok' : 'pend'}">${cf.selfie ? 'Selfie feita' : 'Sem selfie'}</span></div>
+    ${S.fotos.length ? `<div class="grid">${grade}</div>` : '<div class="empty"><b>Nenhuma foto ainda</b>Toque no botão da câmera, embaixo, e vá disparando. Não precisa dizer o que é cada foto.</div>'}
+    <p class="hint gpstxt"></p>
+    <p class="hint">Carimbo: ${esc(dataExtenso(new Date()))} · coordenadas · ${esc([o.cidade, o.uf].filter(Boolean).join(' - ') || 'cidade não informada (corrija em Dados)')}. Para a selfie, toque em "Selfie" dentro da câmera.</p>
+    <button class="linkbtn" id="trocamodo">Câmera em uso: ${S.modo === 'app' ? 'do app (rápida)' : 'do aparelho'} · trocar</button>
+  </div>` + abas();
   pintarGps();
 }
 function verFoto(id) {
   const f = S.fotos.find(x => x.id === id); if (!f) return;
   const v = $('#viewer'), u = URL.createObjectURL(f.blob);
   v.innerHTML = `<img src="${u}" alt="Foto ampliada">${f.suspeita ? `<div class="vnote">Marcada para conferir: ${esc(f.suspeita)}.</div>` : ''}${f.semGps ? '<div class="vnote">Foto sem coordenadas.</div>' : ''}
-    <div class="vbar">${f.suspeita ? '<button data-v="boa">Está boa</button>' : ''}<button data-v="excluir">Excluir</button><button data-v="fechar">Fechar</button></div>`;
+    <div class="vbar">${f.suspeita ? '<button data-v="boa">Está boa</button>' : ''}<button data-v="selfie">${ehSelfie(f) ? 'Não é a selfie' : 'É a selfie'}</button><button data-v="excluir">Excluir</button><button data-v="fechar">Fechar</button></div>`;
   v.hidden = false;
   v.onclick = async e => {
     const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.v === 'excluir' && !b.dataset.certeza) { b.dataset.certeza = '1'; b.textContent = 'Confirmar exclusão'; return; }
     if (b.dataset.v === 'boa') { f.suspeita = ''; await DB.put('fotos', f); }
+    if (b.dataset.v === 'selfie') { f.selfie = !ehSelfie(f); delete f.cat; await DB.put('fotos', f); }
     if (b.dataset.v === 'excluir') { await DB.del('fotos', f.id); S.fotos = S.fotos.filter(x => x.id !== f.id); }
     URL.revokeObjectURL(u); v.hidden = true; v.innerHTML = ''; pintar();
   };
 }
-async function novaFoto(blob, catId, extra) {
+async function novaFoto(blob, extra) {
   try {
-    const f = await carimbarEGravar(blob, S.os, catId, extra);
+    const f = await carimbarEGravar(blob, S.os, extra);
     S.fotos.push(f);
     if (S.os.status === 'nova') { S.os.status = 'andamento'; await salvarOS(); }
     return f;
   } catch (e) { console.error(e); toast('Não consegui gravar a foto. Tente de novo.'); return null; }
 }
+function tirarFoto() {
+  if (S.modo === 'app') return abrirCamera();
+  const inp = $('#natcam'); inp.value = ''; inp.click();
+}
 
 /* câmera dentro do app */
-const cam = { stream: null, ic: null, cat: 'fachada', frente: false, fila: Promise.resolve() };
-async function abrirCamera(catId) {
-  cam.cat = catId; cam.frente = !!cat(catId).selfie;
-  ligarGps();
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast('Este navegador não abre a câmera no app. Use a câmera do aparelho.'); return; }
-  try { await iniciarStream(); } catch (e) { console.error(e); toast('Sem acesso à câmera. Autorize ou use a câmera do aparelho.'); return; }
+const cam = { stream: null, ic: null, frente: false, fila: Promise.resolve(), ultima: null };
+async function abrirCamera() {
+  cam.frente = false; cam.ultima = null;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast('Este navegador não abre a câmera no app. Troque para a câmera do aparelho na aba Fotos.'); return; }
+  try { await iniciarStream(); } catch (e) { console.error(e); toast('Sem acesso à câmera. Autorize, ou troque para a câmera do aparelho na aba Fotos.'); return; }
+  history.pushState({ ...(history.state || {}), cam: true }, '', location.hash);
   $('#cam').hidden = false; pintarCam();
 }
 async function iniciarStream() {
@@ -459,14 +528,16 @@ async function iniciarStream() {
 }
 function pararStream() { if (cam.stream) cam.stream.getTracks().forEach(t => t.stop()); cam.stream = null; cam.ic = null; }
 function pintarCam() {
-  $('#camcats').innerHTML = CATS.map(c => { const n = S.fotos.filter(f => f.cat === c.id).length; return `<button data-cat="${c.id}" aria-pressed="${c.id === cam.cat}">${esc(c.curto || c.n)}${n ? ' · ' + n : ''}</button>`; }).join('');
-  const sel = $('#camcats [aria-pressed="true"]'); if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: 'nearest', inline: 'center' });
+  $('#caminfo').textContent = tituloOS(S.os);
+  $('#camflip').textContent = cam.frente ? 'Voltar à traseira' : 'Selfie';
   $('#camcount').textContent = `${S.fotos.length} foto${S.fotos.length === 1 ? '' : 's'}`;
+  const l = $('#camlast');
+  if (cam.ultima) { l.className = cam.ultima.suspeita ? 'flag' : ''; l.innerHTML = `<img src="${url(cam.ultima.thumb)}" alt="">${cam.ultima.suspeita ? '<br>conferir' : ''}`; } else { l.className = ''; l.innerHTML = ''; }
   pintarGps();
 }
 async function disparar() {
   if (!cam.stream) return;
-  const t0 = Date.now(), catId = cam.cat, fl = $('#flash');
+  const t0 = Date.now(), selfie = cam.frente, fl = $('#flash');
   fl.classList.add('on'); setTimeout(() => fl.classList.remove('on'), 60);
   let blob = null;
   if (cam.ic) { try { blob = await cam.ic.takePhoto(); } catch (e) { blob = null; } }
@@ -476,37 +547,38 @@ async function disparar() {
     c.getContext('2d').drawImage(v, 0, 0); blob = await paraBlob(c, 0.92);
   }
   const mv = movimentoDesde(t0);
-  cam.fila = cam.fila.then(async () => {
-    const f = await novaFoto(blob, catId, { mov: mv });
-    if (f) { $('#camlast').textContent = f.suspeita ? 'Conferir a última' : 'Gravada'; pintarCam(); }
-  });
+  cam.fila = cam.fila.then(async () => { const f = await novaFoto(blob, { mov: mv, selfie }); if (f) { cam.ultima = f; if (!$('#cam').hidden) pintarCam(); } });
 }
-async function fecharCamera() { pararStream(); $('#cam').hidden = true; await cam.fila; pintar(); }
+async function fecharCamInterno() { pararStream(); $('#cam').hidden = true; await cam.fila; await pintar(); }
+function fecharCamera() { if (history.state && history.state.cam) history.back(); else fecharCamInterno(); }
 
 /* ---------- revisão e envio ---------- */
 function pendencias() {
-  const o = S.os, r = o.resp, pend = FORM.map(s => [s.t, obrig(s, r).length - feitas(s, r).length]).filter(x => x[1] > 0), cf = contasFotos(S.fotos);
+  const o = S.os, r = o.resp, pend = FORM.map((s, i) => [s.t, obrig(s, r).length - feitas(s, r).length, i]).filter(x => x[1] > 0), cf = contasFotos(S.fotos);
   const comodos = (r.divisao || []).slice(0, 2).reduce((a, b) => a + b, 0);
   return { pend, cf, semComodos: !comodos, semDescr: r.grave === 'Sim' && !String(r.descr || '').trim() };
 }
-function pintarRevisao() {
+function pintarEnviar() {
   const o = S.os, { pend, cf, semComodos, semDescr } = pendencias();
-  const row = (ok, t, d) => `<div class="chk ${ok ? 'ok' : 'no'}"><span class="ic">${ok ? '✓' : '!'}</span><div>${t}<small>${esc(d)}</small></div></div>`;
+  const row = (ok, t, d, acao) => `<div class="chk ${ok ? 'ok' : 'no'}"><span class="ic">${ok ? '✓' : '!'}</span><div style="flex:1">${t}<small>${esc(d)}</small></div>${!ok && acao ? acao : ''}</div>`;
+  const irPara = (rot, attrs) => `<button class="sbtn" ${attrs}>${rot}</button>`;
   const tudo = !pend.length && cf.ok && !semComodos && !semDescr;
-  app.innerHTML = bar('Revisão', `OS …${curtoOS(o)}`, 'os') + `<div class="screen">
-    ${row(!pend.length, 'Formulário', pend.length ? 'Falta responder: ' + pend.map(x => `${x[0]} (${x[1]})`).join(', ') : 'Todas as respostas preenchidas')}
-    ${row(!semComodos, 'Cômodos', semComodos ? 'Nenhum quarto ou sala informado' : 'Divisão interna informada')}
-    ${row(cf.ok, 'Fotos', cf.ok ? `${cf.total} fotos, mínimo atendido` : 'Falta: ' + cf.falta.join(', '))}
+  app.innerHTML = cabecalho() + `<div class="screen">
+    ${row(!pend.length, 'Formulário', pend.length ? 'Falta: ' + pend.map(x => `${x[0]} (${x[1]})`).join(', ') : 'Todas as respostas preenchidas', pend.length ? irPara('Completar', `data-irsec="${pend[0][2]}"`) : '')}
+    ${row(cf.ok, 'Fotos', cf.ok ? `${cf.total} fotos, mínimo atendido` : 'Falta: ' + cf.falta.join(', '), irPara('Ver fotos', 'data-tab="fotos"'))}
+    ${row(cf.selfie, 'Selfie em frente ao imóvel', cf.selfie ? 'Feita. Vai separada, fora do relatório fotográfico' : 'Recomendada pela Caixa. Use o botão Selfie na câmera')}
     ${row(!cf.semGps, 'Coordenadas', cf.semGps ? `${cf.semGps} foto${cf.semGps > 1 ? 's' : ''} sem coordenadas` : 'Todas as fotos têm coordenadas')}
-    ${row(!semDescr, 'Problemas', semDescr ? 'Marcou problema grave e não descreveu' : (o.resp.grave === 'Sim' ? 'Problema descrito' : 'Nenhum problema grave marcado'))}
-    <div class="box"><b>Pacote para o escritório</b><br>Fotos carimbadas e um resumo em texto com as respostas e as coordenadas em graus, minutos e segundos.
-      <div class="rowbtns"><button class="add" id="compartilhar">Enviar por WhatsApp ou e-mail</button><button class="sbtn" id="baixar">Baixar pacote (.zip)</button></div>
-      <span class="hint">O envio usa a internet. Se estiver sem sinal, conclua agora e envie depois: nada se perde.</span></div>
-  </div><div class="bottombar"><div><button class="btn primary" id="concluir">${o.status === 'concluida' ? 'Reabrir vistoria' : tudo ? 'Concluir vistoria' : 'Concluir mesmo assim'}</button></div></div>`;
+    ${row(!semDescr, 'Problemas', semDescr ? 'Marcou problema grave e não descreveu' : (o.resp.grave === 'Sim' ? 'Problema descrito' : 'Nenhum problema grave marcado'), irPara('Descrever', 'data-irsec="5"'))}
+    <p class="hint">Em condomínio, o banco pede pelo menos 2 fotos das áreas comuns.</p>
+    <div class="box"><b>${o.status === 'concluida' ? 'Enviar ao escritório' : 'Concluir e enviar ao escritório'}</b><br>Vão as fotos carimbadas e um resumo com as respostas e as coordenadas em graus, minutos e segundos.
+      <div class="rowbtns"><button class="add" id="compartilhar">${tudo ? '' : 'Concluir assim e '}Enviar por WhatsApp ou e-mail</button><button class="sbtn" id="baixar">Baixar pacote (.zip)</button></div>
+      <span class="hint">Sem sinal? Toque em "Só concluir" e envie depois: nada se perde.${o.enviada ? ' Enviada em ' + dataCurta(new Date(o.enviada)) + '.' : ''}</span>
+      <div class="rowbtns"><button class="sbtn" id="concluir">${o.status === 'concluida' ? 'Reabrir vistoria' : 'Só concluir'}</button></div></div>
+  </div>` + abas();
 }
 function resumo() {
   const o = S.os, r = o.resp, L = [];
-  const ref = S.fotos.find(f => f.cat === 'fachada' && !f.semGps) || S.fotos.find(f => !f.semGps);
+  const ref = S.fotos.find(f => !f.semGps && !ehSelfie(f)) || S.fotos.find(f => !f.semGps);
   const dv = S.fotos.length ? new Date(S.fotos[0].t) : new Date();
   L.push('VISTORIA ' + rotTipo(o.tipo).toUpperCase(), '');
   L.push(`OS: ${o.numero || ''}`, `Empresa: ${o.empresa || ''}`, `Atividade: ${[o.atividade, o.atividadeDesc].filter(Boolean).join(' - ')}`, `Cliente: ${o.cliente || ''}`, `Contato: ${[o.contato, o.telefone].filter(Boolean).join(' - ')}`);
@@ -519,26 +591,23 @@ function resumo() {
     s.fields.forEach(f => {
       if (!visivel(f, r)) return;
       const v = r[f.k];
-      if (f.type === 'nums') {
-        if (f.items.length > 1 && !v.some(Boolean)) L.push(`${f.q}: nada informado`);
-        f.items.forEach((nm, i) => { if (f.items.length === 1 || v[i]) L.push(`${nm}: ${v[i] || 0}`); });
+      if (f.type === 'ints') {
+        f.items.forEach((nm, i) => L.push(`${nm}: ${vazio(v[i]) ? '(não informado)' : v[i]}`));
         if (f.k === 'predio' && v[0] && v[1]) L.push(`Unidades no prédio: ${v[0] * v[1]}`);
+      } else if (f.type === 'nums') {
+        if (!v.some(Boolean)) L.push(`${f.q}: nada informado`);
+        f.items.forEach((nm, i) => { if (v[i]) L.push(`${nm}: ${v[i]}`); });
       } else if (f.type === 'many') L.push(`${f.q}: ${(v || []).join(', ') || 'nenhum'}`);
       else if (v) L.push(`${f.q}: ${v}`);
       else if (f.type === 'one') L.push(`${f.q}: (não respondido)`);
     });
   });
-  L.push('', '== FOTOS ==');
-  CATS.forEach(c => { const n = S.fotos.filter(f => f.cat === c.id).length; if (n) L.push(`${c.n}: ${n}`); });
-  L.push(`Total: ${S.fotos.length}`, '', `Gerado pelo app Vistoria em Campo (${VERSAO}) em ${dataCurta(new Date())}`);
+  L.push('', '== FOTOS ==', `Total: ${S.fotos.length}`, `Selfie: ${S.fotos.some(ehSelfie) ? 'sim (arquivo com _selfie no nome)' : 'não'}`, '', `Gerado pelo app Vistoria em Campo (${VERSAO}) em ${dataCurta(new Date())}`);
   return L.join('\r\n');
 }
 function arquivos() {
-  const o = S.os, base = `OS${curtoOS(o)}`, cont = {};
-  const fs = S.fotos.map((f, i) => {
-    cont[f.cat] = (cont[f.cat] || 0) + 1;
-    return new File([f.blob], `${base}_${pad2(i + 1)}_${f.cat}${cont[f.cat] > 1 ? cont[f.cat] : ''}.jpg`, { type: 'image/jpeg', lastModified: f.t });
-  });
+  const o = S.os, base = `OS${curtoOS(o)}`;
+  const fs = S.fotos.map((f, i) => new File([f.blob], `${base}_${pad2(i + 1)}${ehSelfie(f) ? '_selfie' : ''}.jpg`, { type: 'image/jpeg', lastModified: f.t }));
   fs.push(new File(['\ufeff' + resumo()], `${base}_resumo.txt`, { type: 'text/plain' }));
   return fs;
 }
@@ -565,10 +634,11 @@ async function zipar(files) {
   fim.setUint32(0, 0x06054b50, true); fim.setUint16(8, files.length, true); fim.setUint16(10, files.length, true); fim.setUint32(12, tamCentral, true); fim.setUint32(16, off, true);
   return new Blob([...partes, ...central, fim], { type: 'application/zip' });
 }
+async function marcarEnviada() { S.os.status = 'concluida'; S.os.enviada = Date.now(); await salvarOS(); pintar(); }
 async function compartilhar() {
-  const fs = arquivos(), o = S.os, dados = { files: fs, title: `Vistoria OS ${o.numero}`, text: `Vistoria OS ${o.numero} - ${o.endereco || ''}` };
+  const fs = arquivos(), o = S.os, dados = { files: fs, title: `Vistoria OS ${o.numero}`, text: `Vistoria OS ${o.numero} - ${tituloOS(o)}` };
   if (navigator.canShare && navigator.canShare({ files: fs })) {
-    try { await navigator.share(dados); } catch (e) { if (e.name !== 'AbortError') toast('O envio foi recusado. Use Baixar pacote.'); }
+    try { await navigator.share(dados); await marcarEnviada(); toast('Marcada como enviada.'); } catch (e) { if (e.name !== 'AbortError') toast('O envio foi recusado. Use Baixar pacote.'); }
   } else toast('Este navegador não compartilha arquivos. Use Baixar pacote.');
 }
 async function baixar() {
@@ -579,69 +649,84 @@ async function baixar() {
 }
 
 /* ---------- eventos ---------- */
-let catNativa = 'fachada';
+const naOS = extra => ({ v: 'os', id: S.id, tab: S.tab, sec: S.sec, ...extra });
 app.addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return;
   const d = b.dataset;
-  if (d.abrir) return ir('os', d.abrir);
-  if (d.ir) return ir(d.ir);
+  if (d.abrir) { const o = await DB.get('os', d.abrir); return ir({ v: 'os', id: d.abrir, tab: o && o.status !== 'nova' ? 'form' : 'dados', sec: 0 }, 'push'); }
+  if (d.continuar) { const u = ultimo(); return ir({ v: 'os', id: u.id, tab: u.tab, sec: u.sec }, 'push'); }
+  if (b.id === 'voltar') return voltarLista();
   if (b.id === 'importar') return $('#txtin').click();
-  if (b.id === 'manual') { const o = { id: uid(), criada: Date.now(), tipo: 'apartamento', status: 'nova', resp: respPadrao(), numero: '', endereco: '', cidade: '', uf: '', recado: '', condominio: '' }; await DB.put('os', o); return ir('editar', o.id); }
+  if (b.id === 'manual') { const o = { id: uid(), criada: Date.now(), tipo: 'apartamento', status: 'nova', resp: respPadrao(), numero: '', endereco: '', cidade: '', uf: '', recado: '', condominio: '', apelido: '' }; await DB.put('os', o); S.os = null; await ir({ v: 'os', id: o.id, tab: 'dados', sec: 0 }, 'push'); S.editando = true; return pintar(); }
   if (b.id === 'instalar' && S.instalar) { S.instalar.prompt(); S.instalar = null; return pintar(); }
+  if (b.id === 'fab') return tirarFoto();
+  if (d.tab) return ir(naOS({ tab: d.tab }));
+  if (d.irsec != null) return ir(naOS({ tab: 'form', sec: +d.irsec }));
+  if (b.id === 'editar') { S.editando = true; return pintar(); }
+  if (b.id === 'fimedicao') { S.editando = false; return pintar(); }
   if (b.id === 'excluir') {
-    if (b.dataset.certeza) { for (const f of S.fotos) await DB.del('fotos', f.id); await DB.del('os', S.os.id); S.os = null; return ir('list'); }
-    b.dataset.certeza = '1'; b.textContent = 'Toque de novo para excluir OS e fotos'; return;
+    if (d.certeza) { for (const f of S.fotos) await DB.del('fotos', f.id); await DB.del('os', S.os.id); localStorage.removeItem('ultimo'); return voltarLista(); }
+    d.certeza = '1'; b.textContent = 'Toque de novo para excluir OS e fotos'; return;
   }
-  if (d.sec != null) { S.sec = +d.sec; return pintarForm(); }
-  if (b.id === 'antes') { S.sec--; return pintarForm(); }
-  if (b.id === 'depois') { if (S.sec === FORM.length - 1) return ir('fotos'); S.sec++; return pintarForm(); }
+  if (d.sec != null) return ir(naOS({ sec: +d.sec }));
+  if (b.id === 'depois') return ir(naOS({ sec: S.sec + 1 }));
   if (d.copiar) {
     const src = await DB.get('os', d.copiar);
-    CAMPOS_PREDIO.forEach(k => { const v = src.resp[k]; S.os.resp[k] = Array.isArray(v) ? v.slice() : v; });
+    CAMPOS_PREDIO.forEach(k => { const v = src.resp[k]; if (v !== undefined) S.os.resp[k] = Array.isArray(v) ? v.slice() : v; });
     if (!S.os.condominio && src.condominio) S.os.condominio = src.condominio;
     await salvarOS(); toast('Prédio e Condomínio copiados. Confira.'); return pintarForm(true);
   }
-  if (d.k && S.view === 'form') {
-    const r = S.os.resp, f = FORM.flatMap(s => s.fields).find(x => x.k === d.k);
+  if (d.k && S.tab === 'form') {
+    const r = S.os.resp, f = CAMPOS.find(x => x.k === d.k);
     if (d.d) { const i = +d.i; r[f.k][i] = Math.max(0, (r[f.k][i] || 0) + (+d.d)); }
-    else if (f.type === 'one') r[f.k] = r[f.k] === d.o ? '' : d.o;
+    else if (f.type === 'one') { r[f.k] = r[f.k] === d.o ? '' : d.o; const esp = ESPELHO[f.k]; if (esp && r[f.k] && !r[esp]) r[esp] = r[f.k]; }
     else r[f.k] = r[f.k].includes(d.o) ? r[f.k].filter(x => x !== d.o) : [...r[f.k], d.o];
     if (S.os.status === 'nova') S.os.status = 'andamento';
     await salvarOS(); return pintarForm(true);
   }
-  if (d.modo) { S.modo = d.modo; localStorage.setItem('modoFoto', S.modo); return pintar(); }
-  if (d.foto) {
-    if (S.modo === 'app') return abrirCamera(d.foto);
-    catNativa = d.foto; const inp = $('#natcam'); inp.setAttribute('capture', cat(d.foto).selfie ? 'user' : 'environment'); inp.value = ''; return inp.click();
-  }
+  if (b.id === 'trocamodo') { S.modo = S.modo === 'app' ? 'aparelho' : 'app'; localStorage.setItem('modoFoto', S.modo); return pintar(); }
   if (d.ver) return verFoto(d.ver);
   if (b.id === 'compartilhar') return compartilhar();
   if (b.id === 'baixar') return baixar();
-  if (b.id === 'concluir') { S.os.status = S.os.status === 'concluida' ? 'andamento' : 'concluida'; await salvarOS(); if (S.os.status === 'concluida') toast('Vistoria concluída. Envie o pacote ao escritório.'); return pintar(); }
+  if (b.id === 'concluir') {
+    if (S.os.status === 'concluida') { S.os.status = 'andamento'; S.os.enviada = null; } else { S.os.status = 'concluida'; toast('Concluída. Falta enviar ao escritório.'); }
+    await salvarOS(); return pintar();
+  }
 });
 app.addEventListener('input', async e => {
-  const t = e.target;
-  if (t.dataset.k && S.view === 'form') { S.os.resp[t.dataset.k] = t.value; await salvarOS(); }
-  if (t.dataset.campo && S.view === 'editar') { S.os[t.dataset.campo] = t.value.trim(); await salvarOS(); }
+  const t = e.target, d = t.dataset;
+  if (d.k && S.tab === 'form') {
+    const r = S.os.resp;
+    if (d.i != null) r[d.k][+d.i] = t.value === '' ? null : Math.max(0, parseInt(t.value, 10) || 0); else r[d.k] = t.value;
+    if (S.os.status === 'nova') S.os.status = 'andamento';
+    await salvarOS(); pintarProgresso();
+  }
+  if (d.campo && S.editando) { S.os[d.campo] = t.value.trim(); await salvarOS(); }
 });
 $('#txtin').addEventListener('change', e => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) importarArquivos(fs); });
 $('#natcam').addEventListener('change', async e => {
   const f = e.target.files[0]; if (!f) return;
-  toast('Gravando a foto…'); const r = await novaFoto(f, catNativa, {}); if (r) toast(r.suspeita ? 'Foto gravada. Confira: ' + r.suspeita : 'Foto gravada'); pintar();
+  toast('Gravando a foto…'); const r = await novaFoto(f, {}); if (r) toast(r.suspeita ? 'Foto gravada. Confira: ' + r.suspeita : `Foto ${S.fotos.length} gravada`); pintar();
 });
 $('#camclose').addEventListener('click', fecharCamera);
-$('#camflip').addEventListener('click', async () => { cam.frente = !cam.frente; try { await iniciarStream(); } catch (e) { toast('Não consegui trocar de câmera.'); } });
+$('#camflip').addEventListener('click', async () => { cam.frente = !cam.frente; try { await iniciarStream(); } catch (e) { cam.frente = !cam.frente; toast('Não consegui trocar de câmera.'); } pintarCam(); });
 $('#shutter').addEventListener('click', disparar);
-$('#camcats').addEventListener('click', async e => {
-  const b = e.target.closest('button'); if (!b) return;
-  const antes = !!cat(cam.cat).selfie; cam.cat = b.dataset.cat; const agora = !!cat(cam.cat).selfie;
-  if (antes !== agora) { cam.frente = agora; try { await iniciarStream(); } catch (err) { /* segue na câmera atual */ } }
-  pintarCam();
-});
-window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); S.instalar = e; if (S.view === 'list') pintar(); });
-document.addEventListener('visibilitychange', () => { if (document.hidden && !$('#cam').hidden) fecharCamera(); });
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); S.instalar = e; if (S.v === 'list') pintar(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { lembrar(); if (!$('#cam').hidden) fecharCamera(); } });
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator) {
+  const tinha = !!navigator.serviceWorker.controller; let recarregou = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (!tinha || recarregou || !$('#cam').hidden) return; recarregou = true; location.reload(); });
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-window.__teste = { lerTxt, decodificar, zipar, resumo, nitidez, abrirImagem, S, DB };
-ir('list');
+window.__teste = { lerTxt, decodificar, zipar, resumo, nitidez, abrirImagem, tituloOS, S, DB };
+
+/* partida: volta para onde parou se a interrupção foi recente */
+(async () => {
+  const h = lerHash();
+  if (h.v === 'os') { history.replaceState({ v: 'list' }, '', '#'); return ir(h, 'push'); }
+  const u = ultimo(), o = u && Date.now() - u.t < 3 * 3600e3 ? await DB.get('os', u.id) : null;
+  await ir({ v: 'list' }, 'replace');
+  if (o && o.status === 'andamento') { await ir({ v: 'os', id: u.id, tab: u.tab, sec: u.sec }, 'push'); toast('Voltei para onde você parou.'); }
+})();
